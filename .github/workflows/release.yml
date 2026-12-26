@@ -18,7 +18,9 @@ jobs:
       contents: write
     if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
+    outputs:
+      zip_sha256: ${{ steps.windows.outputs.zip_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,14 +33,25 @@ jobs:
           gh release list --limit 100 --json tagName,isDraft,isPrerelease > "$RUNNER_TEMP/releases.json"
           tag="$(node verify-release.cjs "$RUNNER_TEMP/releases.json")"
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
-      - name: Publish verified package
+      - name: Build the portable Windows x64 ZIP
+        id: windows
+        if: env.RELEASE_TAG != 'skip'
+        run: node build-windows.cjs
+      - name: Publish verified package and portable app
         if: env.RELEASE_TAG != 'skip'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release create "$RELEASE_TAG" xinsink-win-x64.xup --target "$GITHUB_SHA" --latest \
-            --title "xinsink $RELEASE_TAG" --notes "Windows x64 · xinsink 환경설정에서 업데이트를 확인하세요."
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          [Windows x64 전체 실행판 다운로드](https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/xinsink-Windows-x64.zip)
+
+          **처음 사용하실 때** ZIP 파일의 압축을 모두 풀고 폴더 안의 xinsink.exe를 실행하세요.
+
+          **기존 사용자** xinsink의 환경설정 → 업데이트에서 새 버전을 확인하세요. .xup 파일은 앱이 직접 받습니다.
+          EOF
+          gh release create "$RELEASE_TAG" xinsink-win-x64.xup xinsink-Windows-x64.zip --target "$GITHUB_SHA" --latest \
+            --title "xinsink $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"
 
   verify:
     needs: publish
@@ -50,3 +63,57 @@ jobs:
           persist-credentials: false
       - name: Download the public release with the signed app client
         run: node verify-release.cjs --check-live
+      - name: Verify the public Windows download
+        if: needs.publish.outputs.zip_sha256 != ''
+        env:
+          ZIP_SHA256: ${{ needs.publish.outputs.zip_sha256 }}
+        run: |
+          set -euo pipefail
+          file=xinsink-Windows-x64.zip
+          curl -fsSL --retry 4 --retry-all-errors --max-time 100 --proto '=https' --proto-redir '=https' \
+            -o "$file" "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$file"
+          printf '%s  %s\n' "$ZIP_SHA256" "$file" | sha256sum -c -
+          unzip -tq "$file"
+          sha256sum "$file"
+
+  windows:
+    name: Start the published app on Windows
+    needs: publish
+    if: needs.publish.outputs.zip_sha256 != ''
+    runs-on: windows-latest
+    timeout-minutes: 8
+    env:
+      ZIP_SHA256: ${{ needs.publish.outputs.zip_sha256 }}
+    steps:
+      - name: Check the portable ZIP in a fresh profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = 'xinsink-Windows-x64.zip'
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/$file"
+          Invoke-WebRequest -Uri $url -OutFile $file -MaximumRetryCount 4 -RetryIntervalSec 4
+          if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $env:ZIP_SHA256) {
+            throw 'Portable download checksum mismatch'
+          }
+          $dest = Join-Path $env:RUNNER_TEMP 'portable'
+          Expand-Archive -LiteralPath $file -DestinationPath $dest
+          $env:OTO_TEST_DATA = Join-Path $env:RUNNER_TEMP 'test-profile'
+          $root = Join-Path $dest 'xinsink-Windows'
+          $exe = Join-Path $root 'xinsink.exe'
+          $app = Start-Process -FilePath $exe -WorkingDirectory $root -WindowStyle Hidden -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "App exited with code $($app.ExitCode)" }
+              if ($app.MainWindowTitle -like '* — xinsink') {
+                Write-Host "Loaded project window: $($app.MainWindowTitle)"
+                return
+              }
+            } while ([DateTime]::UtcNow -lt $deadline)
+            throw "The project window did not load. Title: $($app.MainWindowTitle)"
+          } finally {
+            if (!$app.HasExited) { $app.Kill($true) }
+          }
+
