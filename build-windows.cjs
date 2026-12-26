@@ -13,6 +13,7 @@ const RUNTIME='electron-v'+ELECTRON+'-win32-x64.zip';
 const RUNTIME_SHA256='ae53887a23bb640369c93dbd38c408a2af5c0deb86f2fa76c6c244cb444b7f47';
 const FOLDER='xinsink-Windows';
 const ZIP=FOLDER+'-x64.zip';
+const LOCALE_PACKS=new Set(['ko.pak','en-US.pak','ja.pak']);
 const sha256=filename=>createHash('sha256').update(fs.readFileSync(filename)).digest('hex');
 
 function verifyRuntime(archive){
@@ -65,7 +66,12 @@ function entries(root){
       const name=relative+'/'+item.name;
       if(/[\r\n]/.test(name))throw Error('Invalid filename');
       if(item.isDirectory())visit(name);
-      else if(item.isFile())names.push(name);
+      else if(item.isFile()){
+        // Limit only Chromium translations in the ZIP. Keep ICU, fonts,
+        // codecs, graphics fallbacks and every signed app file intact.
+        if(relative===FOLDER+'/locales'&&item.name.endsWith('.pak')&&!LOCALE_PACKS.has(item.name))continue;
+        names.push(name);
+      }
       else throw Error('Unexpected runtime entry '+name);
     }
   }
@@ -87,14 +93,17 @@ function main(){
   execFileSync('unzip',['-q',archive,'-d',runtime]);
   const version=stage(runtime,bytes,readPackage,publicKey);
   const names=entries(scratch);
+  let unpacked=0;
   for(const name of names){
     const file=path.join(scratch,name);
+    unpacked+=fs.statSync(file).size;
     fs.chmodSync(file,name.endsWith('.exe')?0o755:0o644);
     fs.utimesSync(file,946684800,946684800);
   }
   execFileSync('zip',['-X','-q','-6',out,'-@'],{cwd:scratch,input:names.join('\n')+'\n',env:{...process.env,TZ:'UTC'}});
   execFileSync('unzip',['-tq',out]);
   const digest=sha256(out);
+  console.log('Installed',unpacked,'bytes, signed update',bytes.length,'bytes');
   console.log('Built v'+version,ZIP,names.length+' files',fs.statSync(out).size+' bytes',digest);
   if(process.env.GITHUB_OUTPUT)fs.appendFileSync(process.env.GITHUB_OUTPUT,'zip_sha256='+digest+'\n');
 }
