@@ -1,0 +1,52 @@
+name: Publish signed xinsink update
+on:
+  push:
+    paths:
+      - 'xinsink-win-x64.xup'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xinsink-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    permissions:
+      contents: write
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check signature and release order
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release list --limit 100 --json tagName,isDraft,isPrerelease > "$RUNNER_TEMP/releases.json"
+          tag="$(node verify-release.cjs "$RUNNER_TEMP/releases.json")"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+      - name: Publish verified package
+        if: env.RELEASE_TAG != 'skip'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" xinsink-win-x64.xup --target "$GITHUB_SHA" --latest \
+            --title "xinsink $RELEASE_TAG" --notes "Windows x64 · xinsink 환경설정에서 업데이트를 확인하세요."
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the public release with the signed app client
+        run: node verify-release.cjs --check-live
