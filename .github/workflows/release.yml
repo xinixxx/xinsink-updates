@@ -35,7 +35,8 @@ jobs:
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
       - name: Build the portable Windows x64 ZIP
         id: windows
-        if: env.RELEASE_TAG != 'skip'
+        # A manual rerun rebuilds the exact archive for comparison even when
+        # this signed version has already been released. It never replaces it.
         run: node build-windows.cjs
       - name: Publish verified package and portable app
         if: env.RELEASE_TAG != 'skip'
@@ -100,19 +101,28 @@ jobs:
           $env:OTO_TEST_DATA = Join-Path $env:RUNNER_TEMP 'test-profile'
           $root = Join-Path $dest 'xinsink-Windows'
           $exe = Join-Path $root 'xinsink.exe'
-          $app = Start-Process -FilePath $exe -WorkingDirectory $root -WindowStyle Hidden -PassThru
+          $env:ELECTRON_ENABLE_LOGGING = '1'
+          $log = Join-Path $env:RUNNER_TEMP 'xinsink-stderr.log'
+          $app = Start-Process -FilePath $exe -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardError $log -PassThru
           try {
             $deadline = [DateTime]::UtcNow.AddSeconds(60)
             do {
               Start-Sleep -Milliseconds 500
               $app.Refresh()
               if ($app.HasExited) { throw "App exited with code $($app.ExitCode)" }
-              if ($app.MainWindowTitle -like '* — xinsink') {
-                Write-Host "Loaded project window: $($app.MainWindowTitle)"
+              # Hidden windows on non-interactive runners may have no title.
+              # A fresh demo is saved only after rendering the timeline and
+              # loading its audio. Verify the app's own project via Node.
+              $sessions = Join-Path $env:OTO_TEST_DATA 'Projects'
+              $snap = Get-ChildItem -LiteralPath $sessions -Filter '*.otosnap' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($snap) {
+                node -e "const p=require('node:v8').deserialize(require('fs').readFileSync(process.argv[1])); if(p.format!=='oto-studio'||p.tracks.length!==3||!p.tracks.every(t=>t.clips.length)) throw Error('Invalid startup project'); console.log('Ready:',p.title,p.tracks.length,'tracks',p.sources.length,'audio sources');" $snap.FullName
+                if ($LASTEXITCODE -ne 0) { throw 'Project validation failed' }
                 return
               }
             } while ([DateTime]::UtcNow -lt $deadline)
-            throw "The project window did not load. Title: $($app.MainWindowTitle)"
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 }
+            throw 'First project was not rendered and saved within 60 seconds'
           } finally {
             if (!$app.HasExited) { $app.Kill($true) }
           }
