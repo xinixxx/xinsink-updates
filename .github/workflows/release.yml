@@ -116,8 +116,23 @@ jobs:
               $sessions = Join-Path $env:OTO_TEST_DATA 'Projects'
               $snap = Get-ChildItem -LiteralPath $sessions -Filter '*.otosnap' -File -ErrorAction SilentlyContinue | Select-Object -First 1
               if ($snap) {
-                node -e "const p=require('node:v8').deserialize(require('fs').readFileSync(process.argv[1])); if(p.format!=='oto-studio'||p.tracks.length!==3||!p.tracks.every(t=>t.clips.length)) throw Error('Invalid startup project'); console.log('Ready:',p.title,p.tracks.length,'tracks',p.sources.length,'audio sources');" $snap.FullName
-                if ($LASTEXITCODE -ne 0) { throw 'Project validation failed' }
+                # Read the snapshot with the exact V8 version that wrote it.
+                # The hosted runner's Node may be several releases older.
+                $env:ELECTRON_RUN_AS_NODE = '1'
+                $reader = Join-Path $env:RUNNER_TEMP 'verify-snapshot.cjs'
+                @'
+                const fs = require('node:fs');
+                const p = require('node:v8').deserialize(fs.readFileSync(process.argv[2]));
+                if (p.format !== 'oto-studio' || p.tracks.length !== 3 || p.sources.length !== 3 ||
+                    !p.tracks.every(t => t.clips.length)) throw Error('Invalid startup project');
+                console.log('Ready:', p.title, p.tracks.length, 'tracks', p.sources.length, 'audio sources');
+                fs.writeFileSync(process.argv[3], 'ok', {flag:'wx'});
+          '@ | Set-Content -LiteralPath $reader -Encoding utf8
+                $result = Join-Path $env:RUNNER_TEMP 'profile-verified.txt'
+                $verify = Start-Process -FilePath $exe -ArgumentList @($reader, $snap.FullName, $result) -WindowStyle Hidden -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+                if (!$verify.WaitForExit(15000)) { $verify.Kill($true); throw 'Project check timed out' }
+                Get-Content -LiteralPath "$log.out","$log.err"
+                if ($verify.ExitCode -ne 0 -or !(Test-Path -LiteralPath $result)) { throw 'Project validation failed' }
                 return
               }
             } while ([DateTime]::UtcNow -lt $deadline)
