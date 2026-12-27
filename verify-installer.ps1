@@ -70,22 +70,14 @@ try {
   do {
     Start-Sleep -Milliseconds 500
     if ($app.HasExited) { throw "App exited with code $($app.ExitCode)" }
-    $snap = Get-ChildItem -LiteralPath "$profileDir\Projects" -Filter '*.otosnap' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-  } until ($snap -or [DateTime]::UtcNow -ge $deadline)
-  if (!$snap) { throw 'The first project did not open in 60 seconds' }
-  $reader = Join-Path $scratch 'verify-snapshot.cjs'
-  @'
-const fs = require('node:fs');
-const p = require('node:v8').deserialize(fs.readFileSync(process.argv[2]));
-if (p.format !== 'oto-studio' || p.tracks.length !== 3 || p.sources.length !== 3 ||
-    !p.tracks.every(t => t.clips.length)) throw Error('Invalid startup project');
-fs.writeFileSync(process.argv[3], 'ok', {flag:'wx'});
-'@ | Set-Content -LiteralPath $reader -Encoding utf8
-  $result = Join-Path $scratch 'verified.txt'
-  $paths = @($reader, $snap.FullName, $result) | ForEach-Object { '"' + $_ + '"' }
-  $readerProcess = Start-Process -FilePath $exe -ArgumentList $paths -Environment @{ELECTRON_RUN_AS_NODE='1'} -WindowStyle Hidden -PassThru
-  if (!$readerProcess.WaitForExit(15000)) { $readerProcess.Kill($true); throw 'Snapshot verification timed out' }
-  if ($readerProcess.ExitCode -ne 0 -or !(Test-Path -LiteralPath $result) -or $app.HasExited) { throw 'Project validation failed' }
+    $app.Refresh()
+    $ready = $app.MainWindowTitle -eq 'Vocal Session — xinsink' -and $app.Responding
+  } until ($ready -or [DateTime]::UtcNow -ge $deadline)
+  if (!$ready) { throw 'Demo editor did not open in 60 seconds' }
+  Start-Sleep -Milliseconds 800
+  if ($app.HasExited -or !$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
+    throw 'Installed demo could not close cleanly'
+  }
 } catch {
   if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 }
   throw
@@ -101,10 +93,38 @@ while (Get-Process -Name xinsink -ErrorAction SilentlyContinue) {
   if ([DateTime]::UtcNow -ge $deadline) { throw 'A renderer remained open after the app closed' }
   Start-Sleep -Milliseconds 200
 }
+# A first launch must leave My Projects empty until the first edit.
+$projects = Join-Path $profileDir 'Projects'
+if (!(Test-Path -LiteralPath $projects -PathType Container)) { throw 'Missing test project store' }
+if (Get-ChildItem -LiteralPath $projects -Filter '*.otosnap' -File) { throw 'Unexpected autosave of unedited demo' }
+Write-Host 'Installed demo opened and closed without creating a project'
+
+# Seed independent project and PCM data for the repair and uninstall checks.
+$writer = Join-Path $scratch 'fixture.cjs'
+@'
+const fs = require('node:fs'), path = require('node:path'), v8 = require('node:v8');
+const root = process.argv[2], pcm = Buffer.alloc(44100 * 4);
+pcm.writeFloatLE(.125, 4410 * 4);
+const mediaKey = require('node:crypto').createHash('sha256').update(pcm).digest('hex');
+const project = {
+  id:'installer-check', title:'Installer check', updated:Date.now(), format:'oto-studio', version:3, mediaVersion:1,
+  sources:[{id:'source',sampleRate:44100,count:1,frames:44100,mediaKey}],
+  tracks:[{id:'guide',name:'Guide',type:'inst',clips:[{id:'pulse',sourceId:'source',start:0,length:1}]}]
+};
+fs.mkdirSync(path.join(root,'ProjectAudio'), {recursive:true});
+fs.writeFileSync(path.join(root,'ProjectAudio',mediaKey+'.pcm'),pcm,{flag:'wx'});
+const file = path.join(root,'Projects',project.id+'.otosnap');
+fs.writeFileSync(file,v8.serialize(project),{flag:'wx'});
+if (v8.deserialize(fs.readFileSync(file)).sources[0].mediaKey !== mediaKey) throw Error('Fixture verification failed');
+'@ | Set-Content -LiteralPath $writer -Encoding utf8
+$paths = @($writer, $profileDir) | ForEach-Object { '"' + $_ + '"' }
+$writerProcess = Start-Process -FilePath $exe -ArgumentList $paths -Environment @{ELECTRON_RUN_AS_NODE='1'} -WindowStyle Hidden -PassThru
+if (!$writerProcess.WaitForExit(15000)) { $writerProcess.Kill($true); throw 'Fixture creation timed out' }
+if ($writerProcess.ExitCode -ne 0) { throw 'Fixture creation failed' }
+$snap = Get-Item -LiteralPath "$projects\installer-check.otosnap"
 $audio = @(Get-ChildItem -LiteralPath "$profileDir\ProjectAudio" -Filter '*.pcm' -File)
-if (!$audio.Count) { throw 'Demo audio was not stored' }
+if ($audio.Count -ne 1) { throw 'Expected a single PCM fixture' }
 $saved = Get-FileHash -LiteralPath (@($snap.FullName) + $audio.FullName) -Algorithm SHA256
-Write-Host 'Validated the rendered demo project with three tracks and three sources'
 
 # Simulate a missing runtime file only in the fresh test installation.
 $resource = Join-Path $root 'resources.pak'
