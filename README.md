@@ -8,7 +8,7 @@
 
 ### [↓ Windows x64 설치 파일 다운로드](https://github.com/xinixxx/xinsink-updates/releases/latest/download/xinsink-Windows-x64-Setup.exe)
 
-현재 Windows 계정에 설치됩니다.　[최신 버전과 변경 사항](https://github.com/xinixxx/xinsink-updates/releases/latest)
+현재 Windows 데스크톱에 설치됩니다.　[최신 버전과 변경 사항](https://github.com/xinixxx/xinsink-updates/releases/latest)
 
 **[🎙️ 시작 가이드](./START-HERE.md)**　 · 　**[⌨️ 단축키와 마우스 조작](./SHORTCUTS.md)**
 
