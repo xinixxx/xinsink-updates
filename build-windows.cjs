@@ -20,6 +20,52 @@ function verifyRuntime(archive){
   if(sha256(archive)!==RUNTIME_SHA256)throw Error('Electron 45.0.0 Windows x64 checksum mismatch');
 }
 
+function download(url,destination){
+  execFileSync('curl',['-fsSL','--retry','3','--max-time','150','--proto','=https','--proto-redir','=https',
+    '-o',destination,url],{stdio:'inherit'});
+}
+
+// The public repo has no npm install step. Verify both build-only JS packages
+// before extraction, outside the ZIP tree, without running install scripts.
+function loadIconEditor(scratch){
+  const modules=path.join(scratch,'node_modules');
+  for(const [name,version,digest] of [
+    ['pe-library','2.0.3','a0e56f1c62c6e813458923c8936e57e36f23a2075708e41c73e536448c428dd1'],
+    ['resedit','3.1.1','11bbe2a8b75f7f57f15eaa18af4c0bcb124c60a1b9b7672d2d4255944a4bd15e']
+  ]){
+    const filename=name+'-'+version+'.tgz',archive=path.join(scratch,filename);
+    download('https://registry.npmjs.org/'+name+'/-/'+filename,archive);
+    if(sha256(archive)!==digest)throw Error(name+' checksum mismatch');
+    const target=path.join(modules,name);
+    fs.mkdirSync(target,{recursive:true});
+    execFileSync('tar',['-xzf',archive,'-C',target,'--strip-components=1']);
+  }
+  return require(path.join(modules,'resedit/dist/index.js'));
+}
+
+// Explorer uses the executable's resource group, independently of BrowserWindow.
+// Use only the .ico from the verified app staged below.
+function embedIcon(runtime,{NtExecutable,NtExecutableResource,Resource,Data}){
+  const filename=path.join(runtime,'xinsink.exe');
+  const ico=Data.IconFile.from(fs.readFileSync(path.join(runtime,'resources/app/icon.ico')));
+  const exe=NtExecutable.from(fs.readFileSync(filename));
+  const resources=NtExecutableResource.from(exe);
+  const groups=Resource.IconGroupEntry.fromEntries(resources.entries);
+  if(groups.length!==1||!ico.icons.length)throw Error('Unexpected Windows icon resources');
+  Resource.IconGroupEntry.replaceIconsForResource(resources.entries,groups[0].id,groups[0].lang,ico.icons.map(i=>i.data));
+  resources.outputResource(exe);
+  const output=Buffer.from(exe.generate());
+  const {entries}=NtExecutableResource.from(NtExecutable.from(output));
+  const [group]=Resource.IconGroupEntry.fromEntries(entries);
+  if(group?.icons.length!==ico.icons.length||ico.icons.some(({data,width,height},i)=>{
+    const icon=group.icons[i];
+    const entry=entries.find(e=>e.type===3&&e.lang===group.lang&&e.id===icon.iconID);
+    return !entry||icon.width!==width||icon.height!==height||
+      !Buffer.from(entry.bin).equals(Buffer.from(data.isIcon()?data.generate():data.bin));
+  }))throw Error('Embedded Windows icon verification failed');
+  fs.writeFileSync(filename,output);
+}
+
 function stage(runtime,bytes,readPackage,publicKey){
   const {version,files}=readPackage(bytes,publicKey);
   for(const name of ['bootstrap.cjs','updater.cjs','update-key.cjs','update-package.cjs','github-feed.cjs',
@@ -80,18 +126,19 @@ function entries(root){
 }
 
 function main(){
-  const {readPackage}=require('./update-package.cjs');
+  const {readPackage,compareVersions}=require('./update-package.cjs');
   const publicKey=require('./update-key.cjs');
   const bytes=fs.readFileSync('xinsink-win-x64.xup');
   const scratch=fs.mkdtempSync(path.join(tmpdir(),'xinsink-build-'));
   const runtime=path.join(scratch,FOLDER),archive=path.join(scratch,RUNTIME);
   const out=path.resolve(ZIP);
   if(fs.existsSync(out))throw Error('Refusing to modify a previous build');
-  execFileSync('curl',['-fsSL','--retry','3','--max-time','150','--proto','=https','--proto-redir','=https',
-    '-o',archive,'https://github.com/electron/electron/releases/download/v'+ELECTRON+'/'+RUNTIME],{stdio:'inherit'});
+  download('https://github.com/electron/electron/releases/download/v'+ELECTRON+'/'+RUNTIME,archive);
   verifyRuntime(archive);
   execFileSync('unzip',['-q',archive,'-d',runtime]);
   const version=stage(runtime,bytes,readPackage,publicKey);
+  // Preserve the original ZIP checksum on manual reruns of previous releases.
+  if(compareVersions(version,'0.36.0')>0)embedIcon(runtime,loadIconEditor(scratch));
   const names=entries(scratch);
   let unpacked=0;
   for(const name of names){
@@ -108,5 +155,5 @@ function main(){
   if(process.env.GITHUB_OUTPUT)fs.appendFileSync(process.env.GITHUB_OUTPUT,'zip_sha256='+digest+'\n');
 }
 
-module.exports={stage,entries,verifyRuntime};
+module.exports={stage,entries,verifyRuntime,loadIconEditor,embedIcon};
 if(require.main===module)main();
