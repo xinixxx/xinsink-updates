@@ -1,4 +1,4 @@
-name: Publish signed xinsink update
+name: Publish xinsink Windows installer
 on:
   push:
     paths:
@@ -12,133 +12,85 @@ concurrency:
   group: xinsink-release
   cancel-in-progress: false
 
+env:
+  SETUP: xinsink-Windows-x64-Setup.exe
+
 jobs:
   publish:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: windows-latest
+    timeout-minutes: 20
     permissions:
       contents: write
-    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
     outputs:
-      zip_sha256: ${{ steps.windows.outputs.zip_sha256 }}
+      setup_sha256: ${{ steps.build.outputs.setup_sha256 }}
+      version: ${{ steps.build.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check signature and release order
+      - name: Authenticate app and check release order
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          gh release list --limit 100 --json tagName,isDraft,isPrerelease > "$RUNNER_TEMP/releases.json"
-          tag="$(node verify-release.cjs "$RUNNER_TEMP/releases.json")"
-          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
-      - name: Build the portable Windows x64 ZIP
-        id: windows
-        # A manual rerun rebuilds the exact archive for comparison even when
-        # this signed version has already been released. It never replaces it.
-        run: node build-windows.cjs
-      - name: Publish verified package and portable app
+          $list = Join-Path $env:RUNNER_TEMP 'releases.json'
+          gh release list --limit 100 --json tagName,isDraft,isPrerelease | Set-Content -LiteralPath $list -Encoding utf8
+          if ($LASTEXITCODE) { throw 'Could not read releases' }
+          $tag = node verify-release.cjs $list
+          if ($LASTEXITCODE -or $tag -notmatch '^(skip|v[0-9]+\.[0-9]+\.[0-9]+)$') { throw 'Invalid app release' }
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+      - name: Build current-user Windows x64 installer
+        id: build
+        if: env.RELEASE_TAG != 'skip'
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { throw 'Could not install pinned build tools' }
+          node build-windows.cjs
+      - name: Test installation, launch, repair and removal before publishing
+        if: env.RELEASE_TAG != 'skip'
+        env:
+          XINSINK_RUNNER: ${{ runner.environment }}
+        run: ./verify-installer.ps1 -Installer "build/$env:SETUP" -Version $env:RELEASE_TAG.Substring(1)
+      - name: Publish verified installer and signed app update
         if: env.RELEASE_TAG != 'skip'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SETUP_HASH: ${{ steps.build.outputs.setup_sha256 }}
         run: |
-          set -euo pipefail
-          cat > "$RUNNER_TEMP/notes.md" <<EOF
-          [Windows x64 전체 실행판 다운로드](https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/xinsink-Windows-x64.zip)
+          $setup = "build/$env:SETUP"
+          if ((Get-FileHash -LiteralPath $setup).Hash -ne $env:SETUP_HASH) { throw 'Installer changed after build' }
+          $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
+          @"
+          [Windows x64 설치 파일 다운로드](https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/$env:SETUP)
 
-          **처음 사용하실 때** ZIP 파일의 압축을 모두 풀고 폴더 안의 xinsink.exe를 실행하세요.
+          **처음 설치하거나 ZIP 버전에서 옮길 때** 작업을 저장하고 xinsink를 종료한 뒤 설치 파일을 실행하세요. 바탕화면과 시작 메뉴에 바로가기가 생깁니다.
 
-          **기존 사용자** xinsink의 환경설정 → 업데이트에서 새 버전을 확인하세요. .xup 파일은 앱이 직접 받습니다.
-          EOF
-          gh release create "$RELEASE_TAG" xinsink-win-x64.xup xinsink-Windows-x64.zip --target "$GITHUB_SHA" --latest \
-            --title "xinsink $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          **기존 설치 사용자** 환경설정 → 업데이트에서 확인하세요. .xup은 앱이 받는 업데이트 파일입니다.
+
+          **복구와 제거** 설치 파일을 다시 실행하면 누락된 프로그램 파일을 복구합니다. Windows 설정 → 앱 → 설치된 앱에서 제거해도 프로젝트와 녹음은 유지됩니다.
+
+          SHA-256  $env:SETUP_HASH
+          "@ | Set-Content -LiteralPath $notes -Encoding utf8
+          gh release create $env:RELEASE_TAG xinsink-win-x64.xup $setup --target $env:GITHUB_SHA --latest --title "xinsink $env:RELEASE_TAG" --notes-file $notes
 
   verify:
     needs: publish
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Download the public release with the signed app client
+      - name: Verify the live signed update
         run: node verify-release.cjs --check-live
-      - name: Verify the public Windows download
-        if: needs.publish.outputs.zip_sha256 != ''
+      - name: Download and test the public installer in another fresh profile
+        if: needs.publish.outputs.setup_sha256 != ''
         env:
-          ZIP_SHA256: ${{ needs.publish.outputs.zip_sha256 }}
+          XINSINK_RUNNER: ${{ runner.environment }}
+          SETUP_HASH: ${{ needs.publish.outputs.setup_sha256 }}
+          VERSION: ${{ needs.publish.outputs.version }}
         run: |
-          set -euo pipefail
-          file=xinsink-Windows-x64.zip
-          curl -fsSL --retry 4 --retry-all-errors --max-time 100 --proto '=https' --proto-redir '=https' \
-            -o "$file" "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$file"
-          printf '%s  %s\n' "$ZIP_SHA256" "$file" | sha256sum -c -
-          unzip -tq "$file"
-          sha256sum "$file"
-
-  windows:
-    name: Start the published app on Windows
-    needs: publish
-    if: needs.publish.outputs.zip_sha256 != ''
-    runs-on: windows-latest
-    timeout-minutes: 8
-    env:
-      ZIP_SHA256: ${{ needs.publish.outputs.zip_sha256 }}
-    steps:
-      - name: Check the portable ZIP in a fresh profile
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $file = 'xinsink-Windows-x64.zip'
-          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/$file"
-          Invoke-WebRequest -Uri $url -OutFile $file -MaximumRetryCount 4 -RetryIntervalSec 4
-          if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $env:ZIP_SHA256) {
-            throw 'Portable download checksum mismatch'
-          }
-          $dest = Join-Path $env:RUNNER_TEMP 'portable'
-          Expand-Archive -LiteralPath $file -DestinationPath $dest
-          $env:OTO_TEST_DATA = Join-Path $env:RUNNER_TEMP 'test-profile'
-          $root = Join-Path $dest 'xinsink-Windows'
-          $exe = Join-Path $root 'xinsink.exe'
-          $env:ELECTRON_ENABLE_LOGGING = '1'
-          $log = Join-Path $env:RUNNER_TEMP 'xinsink-stderr.log'
-          $app = Start-Process -FilePath $exe -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardError $log -PassThru
-          try {
-            $deadline = [DateTime]::UtcNow.AddSeconds(60)
-            do {
-              Start-Sleep -Milliseconds 500
-              $app.Refresh()
-              if ($app.HasExited) { throw "App exited with code $($app.ExitCode)" }
-              # Hidden windows on non-interactive runners may have no title.
-              # A fresh demo is saved only after rendering the timeline and
-              # loading its audio. Verify the app's own project via Node.
-              $sessions = Join-Path $env:OTO_TEST_DATA 'Projects'
-              $snap = Get-ChildItem -LiteralPath $sessions -Filter '*.otosnap' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($snap) {
-                # Read the snapshot with the exact V8 version that wrote it.
-                # The hosted runner's Node may be several releases older.
-                $env:ELECTRON_RUN_AS_NODE = '1'
-                $reader = Join-Path $env:RUNNER_TEMP 'verify-snapshot.cjs'
-                @'
-                const fs = require('node:fs');
-                const p = require('node:v8').deserialize(fs.readFileSync(process.argv[2]));
-                if (p.format !== 'oto-studio' || p.tracks.length !== 3 || p.sources.length !== 3 ||
-                    !p.tracks.every(t => t.clips.length)) throw Error('Invalid startup project');
-                console.log('Ready:', p.title, p.tracks.length, 'tracks', p.sources.length, 'audio sources');
-                fs.writeFileSync(process.argv[3], 'ok', {flag:'wx'});
-          '@ | Set-Content -LiteralPath $reader -Encoding utf8
-                $result = Join-Path $env:RUNNER_TEMP 'profile-verified.txt'
-                $verify = Start-Process -FilePath $exe -ArgumentList @($reader, $snap.FullName, $result) -WindowStyle Hidden -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
-                if (!$verify.WaitForExit(15000)) { $verify.Kill($true); throw 'Project check timed out' }
-                Get-Content -LiteralPath "$log.out","$log.err"
-                if ($verify.ExitCode -ne 0 -or !(Test-Path -LiteralPath $result)) { throw 'Project validation failed' }
-                return
-              }
-            } while ([DateTime]::UtcNow -lt $deadline)
-            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 }
-            throw 'First project was not rendered and saved within 60 seconds'
-          } finally {
-            if (!$app.HasExited) { $app.Kill($true) }
-          }
-
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/$env:SETUP"
+          Invoke-WebRequest -Uri $url -OutFile $env:SETUP -MaximumRetryCount 4 -RetryIntervalSec 4
+          if ((Get-FileHash -LiteralPath $env:SETUP).Hash -ne $env:SETUP_HASH) { throw 'Installer checksum mismatch' }
+          ./verify-installer.ps1 -Installer $env:SETUP -Version $env:VERSION
