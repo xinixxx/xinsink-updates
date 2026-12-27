@@ -1,0 +1,58 @@
+{
+  "name": "xinsink-desktop-build",
+  "version": "1.0.0",
+  "private": true,
+  "devDependencies": {
+    "electron": "45.0.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "studio.oto.desktop",
+    "productName": "xinsink",
+    "directories": {
+      "app": "app",
+      "output": "build"
+    },
+    "files": [
+      "**/*",
+      "!ui/test-*.mjs",
+      "!ui/*-test.mjs"
+    ],
+    "asar": true,
+    "electronDownload": {
+      "checksums": {
+        "electron-v45.0.0-win32-x64.zip": "ae53887a23bb640369c93dbd38c408a2af5c0deb86f2fa76c6c244cb444b7f47"
+      }
+    },
+    "electronLanguages": [
+      "ko",
+      "en-US",
+      "ja"
+    ],
+    "npmRebuild": false,
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "app/icon.ico",
+      "signExecutable": false,
+      "artifactName": "xinsink-Windows-x64-Setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "packElevateHelper": false,
+      "include": "installer.nsh",
+      "runAfterFinish": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "xinsink",
+      "uninstallDisplayName": "xinsink",
+      "deleteAppDataOnUninstall": false,
+      "installerLanguages": [
+        "ko_KR",
+        "en_US"
+      ]
+    }
+  }
+}

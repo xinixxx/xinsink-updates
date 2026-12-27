@@ -1,0 +1,127 @@
+#Requires -Version 7.4
+# The caller builds the installer or verifies the downloaded SHA-256 first.
+param(
+  [Parameter(Mandatory)][string]$Installer,
+  [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version
+)
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:XINSINK_RUNNER -ne 'github-hosted' -or !$env:RUNNER_TEMP) {
+  throw 'Installer lifecycle tests require a disposable GitHub-hosted Windows runner.'
+}
+$setup = (Get-Item -LiteralPath $Installer).FullName
+if ([IO.Path]::GetExtension($setup) -ne '.exe') { throw 'Expected a Windows setup executable' }
+$root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\xinsink'
+$exe = Join-Path $root 'xinsink.exe'
+$uninstaller = Join-Path $root 'Uninstall xinsink.exe'
+$links = @(
+  Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'xinsink.lnk'
+  Join-Path ([Environment]::GetFolderPath('Programs')) 'xinsink.lnk'
+)
+$shell = New-Object -ComObject WScript.Shell
+function Get-XinsinkRegistration {
+  Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -match '^xinsink(\s|$)' }
+}
+function Invoke-XinsinkSetup([string]$Path) {
+  # Wait for the NSIS child process too. Uninstallers relaunch from %TEMP%.
+  $process = Start-Process -FilePath $Path -ArgumentList '/S','/currentuser' -WindowStyle Hidden -Wait -PassThru
+  if ($process.ExitCode -ne 0) { throw "$Path exited with code $($process.ExitCode)" }
+}
+function Assert-XinsinkInstallation {
+  foreach ($file in $exe, $uninstaller) {
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing installed file: $file" }
+  }
+  $entries = @(Get-XinsinkRegistration)
+  if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $Version -or
+      $entries[0].UninstallString -ne ('"' + $uninstaller + '" /currentuser')) {
+    throw 'Missing, duplicate or incorrect per-user Installed Apps registration'
+  }
+  foreach ($link in $links) {
+    if (!(Test-Path -LiteralPath $link -PathType Leaf) -or $shell.CreateShortcut($link).TargetPath -ne $exe) {
+      throw "Missing or incorrect shortcut: $link"
+    }
+  }
+}
+
+if (Get-XinsinkRegistration) { throw 'Expected a fresh profile without an existing xinsink installation' }
+foreach ($path in @($root) + $links) {
+  if (Test-Path -LiteralPath $path) { throw "Unexpected pre-existing installation path: $path" }
+}
+$testId = 'installer-' + [guid]::NewGuid().ToString('N')
+$scratch = Join-Path $env:RUNNER_TEMP $testId
+# Place an isolated project under the actual application data root. An
+# uninstaller that wipes projects would also erase this profile.
+$profileDir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) "oto Studio\$testId"
+New-Item -ItemType Directory -Path $scratch, "$profileDir\Updates-win-x64-v1" -Force | Out-Null
+Set-Content -LiteralPath "$profileDir\Updates-win-x64-v1\preferences.json" -Value '{"autoCheck":false}' -Encoding utf8
+
+Invoke-XinsinkSetup $setup
+Assert-XinsinkInstallation
+Write-Host "Installed v$Version with desktop and Start menu shortcuts"
+
+# Launch the installed executable, with its bundled V8, on the fresh profile.
+$log = Join-Path $scratch 'app.log'
+$app = Start-Process -FilePath $exe -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardError $log -Environment @{
+  OTO_TEST_DATA = $profileDir
+  ELECTRON_ENABLE_LOGGING = '1'
+}
+try {
+  $deadline = [DateTime]::UtcNow.AddSeconds(60)
+  do {
+    Start-Sleep -Milliseconds 500
+    if ($app.HasExited) { throw "App exited with code $($app.ExitCode)" }
+    $snap = Get-ChildItem -LiteralPath "$profileDir\Projects" -Filter '*.otosnap' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+  } until ($snap -or [DateTime]::UtcNow -ge $deadline)
+  if (!$snap) { throw 'The first project did not open in 60 seconds' }
+  $reader = Join-Path $scratch 'verify-snapshot.cjs'
+  @'
+const fs = require('node:fs');
+const p = require('node:v8').deserialize(fs.readFileSync(process.argv[2]));
+if (p.format !== 'oto-studio' || p.tracks.length !== 3 || p.sources.length !== 3 ||
+    !p.tracks.every(t => t.clips.length)) throw Error('Invalid startup project');
+fs.writeFileSync(process.argv[3], 'ok', {flag:'wx'});
+'@ | Set-Content -LiteralPath $reader -Encoding utf8
+  $result = Join-Path $scratch 'verified.txt'
+  $paths = @($reader, $snap.FullName, $result) | ForEach-Object { '"' + $_ + '"' }
+  $readerProcess = Start-Process -FilePath $exe -ArgumentList $paths -Environment @{ELECTRON_RUN_AS_NODE='1'} -WindowStyle Hidden -PassThru
+  if (!$readerProcess.WaitForExit(15000)) { $readerProcess.Kill($true); throw 'Snapshot verification timed out' }
+  if ($readerProcess.ExitCode -ne 0 -or !(Test-Path -LiteralPath $result) -or $app.HasExited) { throw 'Project validation failed' }
+} catch {
+  if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 }
+  throw
+} finally {
+  if (!$app.HasExited -and (!$app.CloseMainWindow() -or !$app.WaitForExit(10000))) {
+    $app.Kill($true)
+    $app.WaitForExit()
+  }
+}
+# Installer refuses to proceed while any editor or renderer is still running.
+$deadline = [DateTime]::UtcNow.AddSeconds(15)
+while (Get-Process -Name xinsink -ErrorAction SilentlyContinue) {
+  if ([DateTime]::UtcNow -ge $deadline) { throw 'A renderer remained open after the app closed' }
+  Start-Sleep -Milliseconds 200
+}
+$audio = @(Get-ChildItem -LiteralPath "$profileDir\ProjectAudio" -Filter '*.pcm' -File)
+if (!$audio.Count) { throw 'Demo audio was not stored' }
+$saved = Get-FileHash -LiteralPath (@($snap.FullName) + $audio.FullName) -Algorithm SHA256
+Write-Host 'Validated the rendered demo project with three tracks and three sources'
+
+# Simulate a missing runtime file only in the fresh test installation.
+$resource = Join-Path $root 'resources.pak'
+$expected = (Get-FileHash -LiteralPath $resource).Hash
+Move-Item -LiteralPath $resource -Destination (Join-Path $scratch 'resources.pak')
+Invoke-XinsinkSetup $setup
+Assert-XinsinkInstallation
+if ((Get-FileHash -LiteralPath $resource).Hash -ne $expected) { throw 'Setup did not restore the missing runtime file' }
+Write-Host 'Reinstallation restored the original file and retained both shortcuts'
+
+# Invoke only the known uninstaller validated against the registry above.
+Invoke-XinsinkSetup $uninstaller
+if (Get-XinsinkRegistration) { throw 'Installed Apps registration remained after uninstall' }
+foreach ($item in @($exe, $uninstaller) + $links) {
+  if (Test-Path -LiteralPath $item) { throw "Uninstall left behind: $item" }
+}
+foreach ($file in $saved) {
+  if ((Get-FileHash -LiteralPath $file.Path).Hash -ne $file.Hash) { throw 'Setup or uninstall changed project data' }
+}
+Write-Host 'Uninstall removed the app, shortcuts and registration and preserved project data and PCM audio'
