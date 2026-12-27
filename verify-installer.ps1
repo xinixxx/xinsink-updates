@@ -13,11 +13,56 @@ if ([IO.Path]::GetExtension($setup) -ne '.exe') { throw 'Expected a Windows setu
 $root = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\xinsink'
 $exe = Join-Path $root 'xinsink.exe'
 $uninstaller = Join-Path $root 'Uninstall xinsink.exe'
+$projectIcon = Join-Path $root 'resources\xinsink-project.ico'
+$iconHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $PSScriptRoot 'xinsink-project.ico')).Hash
+$classRoot = 'HKEY_CURRENT_USER\Software\Classes'
+$extension = "$classRoot\.oto"
+$progId = 'xinsink.Project'
+$choice = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.oto\UserChoice'
+$priorChoice = [string][Microsoft.Win32.Registry]::GetValue($choice, 'ProgId', '')
+$priorDefault = [string][Microsoft.Win32.Registry]::GetValue($extension, '', '')
+$machineDefault = [string][Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\Software\Classes\.oto', '', '')
 $links = @(
   Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'xinsink.lnk'
   Join-Path ([Environment]::GetFolderPath('Programs')) 'xinsink.lnk'
 )
 $shell = New-Object -ComObject WScript.Shell
+function Get-OtoHandlers {
+  # OpenWithProgids values have type REG_NONE. Check value names, not data.
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Classes\.oto\OpenWithProgids')
+  if ($null -ne $key) {
+    try { $key.GetValueNames() } finally { $key.Dispose() }
+  }
+}
+$priorHandlers = @(Get-OtoHandlers)
+function Assert-OtoAssociation([bool]$Installed) {
+  if ([string][Microsoft.Win32.Registry]::GetValue($choice, 'ProgId', '') -ne $priorChoice) {
+    throw 'Setup changed the existing .oto UserChoice'
+  }
+  $expected = $priorDefault
+  if ($Installed -and !$priorChoice -and !$priorDefault -and !$machineDefault) { $expected = $progId }
+  if ([string][Microsoft.Win32.Registry]::GetValue($extension, '', '') -ne $expected) {
+    throw 'Unexpected .oto default handler'
+  }
+  $handlers = @(Get-OtoHandlers)
+  foreach ($name in $priorHandlers) {
+    if ($handlers -notcontains $name) { throw 'Setup removed an existing .oto handler' }
+  }
+  if (($handlers -contains $progId) -ne $Installed) { throw 'Incorrect .oto Open With registration' }
+  if (!$Installed) {
+    if (Test-Path -LiteralPath "HKCU:\Software\Classes\$progId") { throw 'Uninstall left the project ProgID' }
+    return
+  }
+  $class = "$classRoot\$progId"
+  if ([Microsoft.Win32.Registry]::GetValue("$class\shell", '', '') -ne 'open' -or
+      [Microsoft.Win32.Registry]::GetValue("$class\shell\open\command", '', '') -ne ('"' + $exe + '" "%1"')) {
+    throw 'Incorrect or unquoted project launch command'
+  }
+  if ([Microsoft.Win32.Registry]::GetValue("$class\DefaultIcon", '', '') -ne ('"' + $projectIcon + '",0') -or
+      (Get-FileHash -LiteralPath $projectIcon -Algorithm SHA256).Hash -ne $iconHash) {
+    throw 'Installed project icon or DefaultIcon registration does not match this release'
+  }
+}
 function Get-XinsinkRegistration {
   Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
     Where-Object { $_.DisplayName -match '^xinsink(\s|$)' }
@@ -28,6 +73,7 @@ function Invoke-XinsinkSetup([string]$Path) {
   if ($process.ExitCode -ne 0) { throw "$Path exited with code $($process.ExitCode)" }
 }
 function Assert-XinsinkInstallation {
+  Assert-OtoAssociation $true
   foreach ($file in $exe, $uninstaller) {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing installed file: $file" }
   }
@@ -130,15 +176,17 @@ $saved = Get-FileHash -LiteralPath (@($snap.FullName) + $audio.FullName) -Algori
 $resource = Join-Path $root 'resources.pak'
 $expected = (Get-FileHash -LiteralPath $resource).Hash
 Move-Item -LiteralPath $resource -Destination (Join-Path $scratch 'resources.pak')
+Move-Item -LiteralPath $projectIcon -Destination (Join-Path $scratch 'xinsink-project.ico')
 Invoke-XinsinkSetup $setup
 Assert-XinsinkInstallation
 if ((Get-FileHash -LiteralPath $resource).Hash -ne $expected) { throw 'Setup did not restore the missing runtime file' }
-Write-Host 'Reinstallation restored the original file and retained both shortcuts'
+Write-Host 'Reinstallation restored runtime and icon files, .oto handler and shortcuts'
 
 # Invoke only the known uninstaller validated against the registry above.
 Invoke-XinsinkSetup $uninstaller
+Assert-OtoAssociation $false
 if (Get-XinsinkRegistration) { throw 'Installed Apps registration remained after uninstall' }
-foreach ($item in @($exe, $uninstaller) + $links) {
+foreach ($item in @($exe, $uninstaller, $projectIcon) + $links) {
   if (Test-Path -LiteralPath $item) { throw "Uninstall left behind: $item" }
 }
 foreach ($file in $saved) {

@@ -24,6 +24,9 @@ function stage(appDir,bytes,readPackage,publicKey){
 
 function verifyBundle(dir,{files,version}){
   const asar=require('@electron/asar');
+  const icon='xinsink-project.ico';
+  if(!fs.readFileSync(path.join(dir,'resources',icon)).equals(fs.readFileSync(icon)))
+    throw Error('The installed .oto icon does not match the project icon');
   const packed=path.join(dir,'resources','app.asar');
   const names=asar.listPackage(packed).map(n=>n.slice(1).replaceAll('\\','/')).filter(n=>n!=='ui');
   if(names.length!==files.size||names.some(n=>!files.has(n)))throw Error('Unexpected ASAR file list');
