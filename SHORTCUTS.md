@@ -1,6 +1,6 @@
 # 단축키와 마우스 조작
 
-[홈](./README.md)　·　[시작 가이드](./START-HERE.md)　·　Windows용 xinsink 0.51.0
+[홈](./README.md)　·　[시작 가이드](./START-HERE.md)　·　Windows용 xinsink 0.51.1
 
 [녹음과 재생](#녹음과-재생)　·　[클립 편집](#클립-편집)　·　[마우스 조작](#마우스-조작)　·　[피치 편집](#피치-편집)　·　[도구와 믹서](#도구와-믹서)　·　[파일과 저장](#파일과-저장)
 
@@ -108,5 +108,7 @@
 | <kbd>Ctrl + Z</kbd> | 실행 취소 |
 | <kbd>Ctrl + Shift + Z</kbd> / <kbd>Ctrl + Y</kbd> | 다시 실행 |
 | <kbd>Ctrl + ,</kbd> | 환경설정 열기 |
+
+**환경설정 → 화면**에서 테마 목록을 선택하고 <kbd>↑</kbd> <kbd>↓</kbd>로 미리 보세요. <kbd>Home</kbd>은 첫 테마, <kbd>End</kbd>는 마지막 테마로 이동합니다. **테마 적용**을 눌러야 변경 사항이 저장됩니다.
 
 [첫 녹음 따라 하기](./START-HERE.md)　·　[저장과 내보내기](./START-HERE.md#프로젝트와-음악-파일-저장하기)　·　[홈으로](./README.md)
